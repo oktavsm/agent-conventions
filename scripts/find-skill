@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""
+find-skill — Fast CLI Navigator for the AgentConventions Skills Taxonomy.
+Searches ~2,000+ skills by query, category, or keyword in sub-10ms.
+"""
+import sys, os, json
+
+INDEX_PATH = os.path.expanduser('~/.skills-library/SKILLS_INDEX.json')
+
+def main():
+    if not os.path.exists(INDEX_PATH):
+        print(f"Error: Index not found at {INDEX_PATH}")
+        print("Please run install.sh to initialize the skills taxonomy.")
+        sys.exit(1)
+
+    with open(INDEX_PATH, 'r') as f:
+        data = json.load(f)
+
+    if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'):
+        print(f"=== AGENTCONVENTIONS SKILL NAVIGATOR (Total: {data['total_skills']} Skills) ===")
+        print("Usage: find-skill <query>   (e.g., find-skill android, find-skill compose, find-skill debug)")
+        print("\nAvailable Categories:")
+        for pcat, subs in sorted(data['taxonomy'].items()):
+            pname = pcat.replace('_', ' ').title()
+            tot = sum(subs.values())
+            print(f"  • {pname} ({tot} skills)")
+            for scat, count in sorted(subs.items()):
+                print(f"      - {scat}: {count}")
+        print("\nExamples:")
+        print("  find-skill compose")
+        print("  find-skill debug")
+        print("  find-skill golang")
+        sys.exit(0)
+
+    query = sys.argv[1].lower()
+    matches = []
+    
+    for name, info in data['skills'].items():
+        score = 0
+        if query == name.lower():
+            score = 100
+        elif query in name.lower():
+            score = 50
+        elif query in info.get('description', '').lower():
+            score = 20
+        elif query in info.get('sub_cat', '').lower():
+            score = 10
+
+        if score > 0:
+            matches.append((score, info))
+
+    matches.sort(key=lambda x: x[0], reverse=True)
+
+    if not matches:
+        print(f"No skills found matching '{query}'.")
+        print("Run 'find-skill' without arguments to explore all categories.")
+        sys.exit(0)
+
+    print(f"\nFound {len(matches)} matching skills for '{query}':\n")
+    print(f"{'No':<3} {'Category':<25} {'Skill Name':<35} {'Description'}")
+    print("-" * 110)
+    for i, (_, s) in enumerate(matches[:25], 1):
+        cat_str = f"{s['parent_cat'][3:]}/{s['sub_cat']}"
+        desc = s['description'][:45] + '...' if len(s['description']) > 45 else s['description']
+        print(f"{i:<3} {cat_str:<25} {s['name']:<35} {desc}")
+
+    if len(matches) > 25:
+        print(f"\n... and {len(matches) - 25} more skills. Narrow your search for specific results.")
+    print(f"\nFull SKILL.md path: ~/.skills-library/catalog/<skill-name>/SKILL.md")
+
+if __name__ == '__main__':
+    main()
