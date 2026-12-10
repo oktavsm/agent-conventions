@@ -1,24 +1,76 @@
 #!/usr/bin/env python3
 """
-find-skill — Fast CLI Navigator for the AgentConventions Skills Taxonomy.
-Searches ~2,000+ skills by query, category, or keyword in sub-10ms.
-"""
-import sys, os, json
+find-skill — Hybrid Keyword + Gemini RAG Semantic Navigator for the 3-Tier Skill Framework.
 
-INDEX_PATH = os.path.expanduser('~/.skills-library/SKILLS_INDEX.json')
+Usage:
+  find-skill                     Show full 9-branch taxonomy summary
+  find-skill <keyword>           Instant keyword search (auto-falls back to RAG if < 3 hits)
+  find-skill --rag "<query>"     Force Gemini Embedding 2 semantic RAG search across 2,100+ skills
+"""
+import json
+import os
+import sys
+
+LIB_DIR = os.path.expanduser('~/.skills-library')
+INDEX_PATH = os.path.join(LIB_DIR, 'SKILLS_INDEX.json')
+AGY_CORE_DIR = os.path.expanduser('~/.gemini/antigravity-cli/skills')
+
+
+def get_core_set():
+    if not os.path.isdir(AGY_CORE_DIR):
+        return set()
+    return {e.name for e in os.scandir(AGY_CORE_DIR) if not e.name.startswith('.')}
+
+
+def print_table(rows, header_title):
+    core_set = get_core_set()
+    print(f"\n{header_title}\n")
+    print(f"{'No':<3} {'Tier':<6} {'Category':<28} {'Skill Name':<34} {'Info'}")
+    print("-" * 116)
+    for i, (info, extra) in enumerate(rows[:25], 1):
+        tier = 'CORE' if info['name'] in core_set else 'tree'
+        cat_str = f"{info['parent_cat'][3:]}/{info['sub_cat']}"[:27]
+        desc = info.get('description', '')
+        desc = desc[:40] + '...' if len(desc) > 40 else desc
+        tail = f"{extra} {desc}".strip()
+        print(f"{i:<3} {tier:<6} {cat_str:<28} {info['name']:<34} {tail}")
+    print("\nPath SKILL.md: ~/.skills-library/catalog/<skill-name>/SKILL.md")
+
+
+def run_rag_search(query, skills_map):
+    sys.path.insert(0, LIB_DIR)
+    try:
+        import curator_engine as ce
+        store = ce.EmbeddingStore()
+        if len(store.names) == 0:
+            print("[rag] Embeddings belum dibangun. Jalankan `skill-sync --reindex-rag` dulu.")
+            return []
+        rotator = ce.KeyRotator()
+        hits = store.search_query(rotator, query, top_k=15)
+        return [
+            (skills_map[name], f"[sim={sim:.2f}]")
+            for name, sim in hits
+            if name in skills_map
+        ]
+    except Exception as e:
+        print(f"[rag] Semantic search unavailable ({e})")
+        return []
+
 
 def main():
     if not os.path.exists(INDEX_PATH):
         print(f"Error: Index not found at {INDEX_PATH}")
-        print("Please run install.sh to initialize the skills taxonomy.")
         sys.exit(1)
 
     with open(INDEX_PATH, 'r') as f:
         data = json.load(f)
 
-    if len(sys.argv) < 2 or sys.argv[1] in ('-h', '--help'):
-        print(f"=== AGENTCONVENTIONS SKILL NAVIGATOR (Total: {data['total_skills']} Skills) ===")
-        print("Usage: find-skill <query>   (e.g., find-skill android, find-skill compose, find-skill debug)")
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help'):
+        print(f"=== SKILL NAVIGATOR + GEMINI RAG (Total: {data['total_skills']} Skills) ===")
+        print("Usage:")
+        print("  find-skill <keyword>              Instant keyword search (auto-RAG fallback)")
+        print("  find-skill --rag \"<kalimat>\"      Semantic RAG search (Gemini Embedding 2)")
         print("\nAvailable Categories:")
         for pcat, subs in sorted(data['taxonomy'].items()):
             pname = pcat.replace('_', ' ').title()
@@ -26,47 +78,59 @@ def main():
             print(f"  • {pname} ({tot} skills)")
             for scat, count in sorted(subs.items()):
                 print(f"      - {scat}: {count}")
-        print("\nExamples:")
-        print("  find-skill compose")
-        print("  find-skill debug")
-        print("  find-skill golang")
         sys.exit(0)
 
-    query = sys.argv[1].lower()
-    matches = []
-    
-    for name, info in data['skills'].items():
-        score = 0
-        if query == name.lower():
-            score = 100
-        elif query in name.lower():
-            score = 50
-        elif query in info.get('description', '').lower():
-            score = 20
-        elif query in info.get('sub_cat', '').lower():
-            score = 10
+    force_rag = False
+    if args[0] in ('--rag', '-r'):
+        force_rag = True
+        args = args[1:]
 
+    query = ' '.join(args).strip()
+    if not query:
+        print("Query kosong. Contoh: find-skill --rag \"audit performa compose\"")
+        sys.exit(1)
+
+    skills_map = data['skills']
+
+    if force_rag:
+        rag_rows = run_rag_search(query, skills_map)
+        if rag_rows:
+            print_table(rag_rows, f"RAG Semantic Search (Gemini Embedding 2) untuk '{query}':")
+        return
+
+    q_lower = query.lower()
+    matches = []
+    for name, info in skills_map.items():
+        score = 0
+        if q_lower == name.lower():
+            score = 100
+        elif q_lower in name.lower():
+            score = 50
+        elif q_lower in info.get('description', '').lower():
+            score = 20
+        elif q_lower in info.get('sub_cat', '').lower():
+            score = 10
         if score > 0:
             matches.append((score, info))
 
     matches.sort(key=lambda x: x[0], reverse=True)
 
+    # Auto-trigger RAG if natural language query (spaces) or < 3 keyword matches
+    if len(matches) < 3 or ' ' in query:
+        rag_rows = run_rag_search(query, skills_map)
+        if rag_rows:
+            print_table(rag_rows, f"Hybrid/RAG Semantic Search untuk '{query}':")
+            return
+
     if not matches:
-        print(f"No skills found matching '{query}'.")
-        print("Run 'find-skill' without arguments to explore all categories.")
-        sys.exit(0)
+        print(f"Tidak ada skill cocok dengan '{query}'. Coba: find-skill --rag \"{query}\"")
+        return
 
-    print(f"\nFound {len(matches)} matching skills for '{query}':\n")
-    print(f"{'No':<3} {'Category':<25} {'Skill Name':<35} {'Description'}")
-    print("-" * 110)
-    for i, (_, s) in enumerate(matches[:25], 1):
-        cat_str = f"{s['parent_cat'][3:]}/{s['sub_cat']}"
-        desc = s['description'][:45] + '...' if len(s['description']) > 45 else s['description']
-        print(f"{i:<3} {cat_str:<25} {s['name']:<35} {desc}")
-
+    rows = [(info, '') for _, info in matches]
+    print_table(rows, f"Ditemukan {len(matches)} skill cocok dengan '{query}':")
     if len(matches) > 25:
-        print(f"\n... and {len(matches) - 25} more skills. Narrow your search for specific results.")
-    print(f"\nFull SKILL.md path: ~/.skills-library/catalog/<skill-name>/SKILL.md")
+        print(f"... dan {len(matches) - 25} skill lainnya. Gunakan `find-skill --rag \"{query}\"` untuk ranking semantik.")
+
 
 if __name__ == '__main__':
     main()

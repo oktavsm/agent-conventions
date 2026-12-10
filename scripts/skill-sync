@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""
+skill-sync — One-command AI-Curated manager for the 3-Tier AgentConventions Skill Framework.
+
+Usage:
+  skill-sync                         Auto-harvest new skills from agent folders into
+                                     catalog/, sync RAG embeddings, run Gemini RAG Curator
+                                     on every new skill (auto-placing in exact tree branch &
+                                     auto-promoting Tier 1 Core-worthy skills), and rebuild index.
+  skill-sync --install <git-url>     Clone a Git repo, absorb all SKILL.md folders, run Gemini
+                                     RAG Curator on each, place in tree & promote Core-worthy ones.
+                                     Add --core to force all into Core, or --no-auto-core to keep
+                                     all in Tree.
+  skill-sync --curate <name...>      Run Gemini RAG Curator on existing skill(s). Add --apply
+                                     to apply its Core/Tree tier decision across agy/codex/claude.
+  skill-sync --reindex-rag           Build/update Gemini Embedding 2 vectors for the whole catalog.
+  skill-sync --core <name...>        Manually promote skill(s) to Tier 1 Core (agy, codex, claude).
+  skill-sync --tree <name...>        Manually demote skill(s) from Tier 1 Core back to Tier 2 Tree.
+  skill-sync --list-core             List currently active Tier 1 Core skills per agent.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HOME = os.path.expanduser('~')
+LIB_DIR = os.path.join(HOME, '.skills-library')
+CATALOG_DIR = os.path.join(LIB_DIR, 'catalog')
+TREE_DIR = os.path.join(LIB_DIR, 'tree')
+INDEX_MD = os.path.join(LIB_DIR, 'SKILLS_INDEX.md')
+INDEX_JSON = os.path.join(LIB_DIR, 'SKILLS_INDEX.json')
+
+sys.path.insert(0, LIB_DIR)
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+CLASSIFIER_PATHS = [
+    os.path.join(LIB_DIR, 'classify_skills.py'),
+    os.path.join(SCRIPT_DIR, 'classify_skills.py'),
+]
+
+AGENT_CORE_DIRS = {
+    'agy': os.path.join(HOME, '.gemini/antigravity-cli/skills'),
+    'codex': os.path.join(HOME, '.codex/skills'),
+    'claude': os.path.join(HOME, '.claude/skills'),
+}
+
+HARVEST_CLEAN_DIRS = [
+    (os.path.join(HOME, '.agents/skills'), {'synced'}),
+    (os.path.join(HOME, '.gemini/skills'), set()),
+    (os.path.join(HOME, '.gemini/config/skills'), set()),
+    (os.path.join(HOME, '.gemini/antigravity-cli/skills'), set()),
+    (os.path.join(HOME, '.codex/skills'), {'.system', 'hatch-pet', 'open-vscode'}),
+    (os.path.join(HOME, '.claude/skills'), {'synced'}),
+]
+
+READONLY_SYNC_DIRS = [
+    os.path.join(HOME, '.gemini/config/plugins/antislop/skills'),
+    os.path.join(HOME, '.gemini/config/plugins/ponytail/skills'),
+]
+
+PLUGIN_OWNED_BY_AGY_CODEX = {
+    'antislop', 'antislop-pixel', 'antislop-ui', 'antislop-human',
+    'antislop-layoutmobile', 'antislop-copywriting', 'antislop-code',
+    'ponytail', 'ponytail-audit', 'ponytail-review', 'ponytail-debt',
+    'ponytail-gain', 'ponytail-help',
+}
+
+MAX_AUTO_CORE_BUDGET = 82
+
+
+def find_classifier():
+    for p in CLASSIFIER_PATHS:
+        if os.path.exists(p):
+            return p
+    raise FileNotFoundError(
+        'classify_skills.py not found in agent-conventions/scripts/ or ~/.skills-library/'
+    )
+
+
+def dereference_catalog_symlinks():
+    count = 0
+    for e in list(os.scandir(CATALOG_DIR)):
+        if e.is_symlink():
+            real = os.path.realpath(e.path)
+            if os.path.isdir(real):
+                os.unlink(e.path)
+                shutil.copytree(real, e.path)
+                count += 1
+            else:
+                os.unlink(e.path)
+    return count
+
+
+def absorb_skill_dir(src_path, skill_name):
+    dst = os.path.join(CATALOG_DIR, skill_name)
+    is_new = not os.path.exists(dst)
+    subprocess.run(
+        ['rsync', '-aL', '--exclude=.git', '--update', src_path.rstrip('/') + '/', dst + '/'],
+        check=True,
+    )
+    return is_new
+
+
+def harvest_all():
+    os.makedirs(CATALOG_DIR, exist_ok=True)
+    deref = dereference_catalog_symlinks()
+    if deref:
+        print(f'[catalog] Dereferenced {deref} internal symlinks.')
+
+    newly_added = []
+    updated = []
+    cleaned = 0
+
+    for folder, preserve in HARVEST_CLEAN_DIRS:
+        if not os.path.isdir(folder):
+            continue
+        is_agent_core = folder in AGENT_CORE_DIRS.values()
+        for e in list(os.scandir(folder)):
+            if e.name.startswith('.') or e.name in preserve:
+                continue
+            if is_agent_core and e.is_symlink():
+                if not os.path.exists(e.path):
+                    os.unlink(e.path)
+                    cleaned += 1
+                continue
+
+            real_src = os.path.realpath(e.path)
+            has_skill = os.path.isdir(real_src) and os.path.exists(os.path.join(real_src, 'SKILL.md'))
+            if has_skill:
+                if os.path.realpath(os.path.join(CATALOG_DIR, e.name)) != real_src:
+                    is_new = absorb_skill_dir(real_src, e.name)
+                    if is_new:
+                        newly_added.append(e.name)
+                    else:
+                        updated.append(e.name)
+                if e.is_symlink() or e.is_file():
+                    os.unlink(e.path)
+                elif e.is_dir():
+                    shutil.rmtree(e.path)
+                cleaned += 1
+
+    for folder in READONLY_SYNC_DIRS:
+        if not os.path.isdir(folder):
+            continue
+        for e in os.scandir(folder):
+            if e.name.startswith('.'):
+                continue
+            real_src = os.path.realpath(e.path)
+            if os.path.isdir(real_src) and os.path.exists(os.path.join(real_src, 'SKILL.md')):
+                is_new = absorb_skill_dir(real_src, e.name)
+                if is_new:
+                    newly_added.append(e.name)
+
+    return sorted(set(newly_added)), sorted(set(updated)), cleaned
+
+
+def install_from_git(git_url):
+    os.makedirs(CATALOG_DIR, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix='skill-sync-')
+    installed = []
+    try:
+        print(f'[install] Cloning {git_url} ...')
+        subprocess.run(['git', 'clone', '--depth', '1', git_url, tmp_dir], check=True)
+
+        skill_dirs = []
+        for root, dirs, files in os.walk(tmp_dir):
+            dirs[:] = [d for d in dirs if d != '.git']
+            if 'SKILL.md' in files:
+                skill_dirs.append(root)
+                dirs[:] = []
+
+        if not skill_dirs:
+            print('[error] No SKILL.md found in repository.')
+            sys.exit(1)
+
+        for sdir in sorted(skill_dirs):
+            name = None
+            with open(os.path.join(sdir, 'SKILL.md'), 'r', errors='ignore') as f:
+                for line in f.readlines()[:25]:
+                    if line.startswith('name:'):
+                        cand = line.split(':', 1)[1].strip().strip('"\'')
+                        if cand:
+                            name = cand
+                        break
+            if not name:
+                if os.path.abspath(sdir) == os.path.abspath(tmp_dir):
+                    repo_base = git_url.rstrip('/').split('/')[-1]
+                    name = repo_base[:-4] if repo_base.endswith('.git') else repo_base
+                else:
+                    name = os.path.basename(sdir)
+
+            absorb_skill_dir(sdir, name)
+            installed.append(name)
+            print(f'  + Absorbed into catalog: {name}')
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return installed
+
+
+def promote_to_core(names):
+    for name in names:
+        src = os.path.join(CATALOG_DIR, name)
+        if not os.path.exists(os.path.join(src, 'SKILL.md')):
+            print(f'[warn] Skill not found in catalog: {name} (skipping)')
+            continue
+        linked = []
+        for agent, adir in AGENT_CORE_DIRS.items():
+            if agent in ('agy', 'codex') and name in PLUGIN_OWNED_BY_AGY_CODEX:
+                linked.append(f'{agent}(plugin)')
+                continue
+            os.makedirs(adir, exist_ok=True)
+            dst = os.path.join(adir, name)
+            if os.path.islink(dst) or os.path.isfile(dst):
+                os.unlink(dst)
+            elif os.path.isdir(dst):
+                shutil.rmtree(dst)
+            os.symlink(src, dst)
+            linked.append(agent)
+        print(f'[core+] {name} -> {", ".join(linked)}')
+
+
+def demote_to_tree(names):
+    for name in names:
+        removed = []
+        for agent, adir in AGENT_CORE_DIRS.items():
+            dst = os.path.join(adir, name)
+            if os.path.islink(dst) or os.path.isfile(dst):
+                os.unlink(dst)
+                removed.append(agent)
+            elif os.path.isdir(dst):
+                shutil.rmtree(dst)
+                removed.append(agent)
+        if removed:
+            print(f'[tree] Demoted {name} from: {", ".join(removed)} (still safe in catalog/)')
+        else:
+            print(f'[info] {name} was not in any Tier 1 Core folder.')
+
+
+def rebuild_tree(quiet=False):
+    classifier = find_classifier()
+    if not quiet:
+        print('[index] Rebuilding taxonomy tree and SKILLS_INDEX ...')
+    stdout = subprocess.DEVNULL if quiet else None
+    subprocess.run(
+        [sys.executable, classifier, CATALOG_DIR, TREE_DIR, INDEX_MD, INDEX_JSON],
+        check=True,
+        stdout=stdout,
+    )
+
+
+def run_ai_curation(skill_names, auto_apply_tier=True, force_all_core=False, fast=False):
+    try:
+        import curator_engine as ce
+    except Exception as e:
+        print(f'[warn] Curator engine unavailable ({e}); skipping AI curation.')
+        return
+
+    try:
+        rotator = ce.KeyRotator()
+    except Exception as e:
+        print(f'[warn] Gemini keys unavailable ({e}); skipping AI curation.')
+        return
+
+    store = ce.EmbeddingStore()
+    if len(store.names) > 0:
+        # Incrementally embed newly added skills before RAG retrieval
+        store.sync_all(rotator, verbose=False)
+
+    print(f'\n[curator] Evaluating {len(skill_names)} skill(s) with Gemini RAG Curator ...')
+    for name in skill_names:
+        try:
+            verdict = ce.curate_skill(name, rotator=rotator, store=store, fast=fast)
+            cat_str = f"{verdict['parent_cat']}/{verdict['sub_cat']}"
+            tier = verdict['tier'].upper()
+            score_100 = verdict.get('score_100', int(verdict['score'] * 10))
+            rb = verdict.get('rubric', {})
+            overlaps = ', '.join(verdict.get('overlap_with', [])) or 'none'
+            replaces = verdict.get('replaces_core', '').strip()
+            gates = verdict.get('gate_failures', [])
+
+            print(f'\n  * {name} [{verdict["model"]}]')
+            print(f'    Tree    : {cat_str}')
+            print(f'    Verdict : TIER={"1 (CORE)" if tier == "CORE" else "2 (TREE)"} | Score={score_100}/100 | Active Overlap: {overlaps}')
+            if rb:
+                print(
+                    f'    Rubric  : depth={rb.get("depth",0)}/25 | fit={rb.get("stack_fit",0)}/25 | '
+                    f'uniq={rb.get("uniqueness",0)}/25 | freq={rb.get("frequency",0)}/15 | safe={rb.get("safety_hygiene",0)}/10'
+                )
+            if gates:
+                print(f'    Gate    : held in Tree ({"; ".join(gates)})')
+            if replaces:
+                print(f'    Replace : kandidat pengganti Core `{replaces}`')
+            print(f'    Summary : {verdict["summary"]}')
+            print(f'    Reason  : {verdict["reason"]}')
+
+            if force_all_core:
+                promote_to_core([name])
+            elif auto_apply_tier:
+                if tier == 'CORE':
+                    current_core_cnt = len(ce.get_active_core_skills())
+                    if current_core_cnt >= MAX_AUTO_CORE_BUDGET and name not in ce.get_active_core_skills():
+                        print(f'    [budget] Core at {current_core_cnt}/{MAX_AUTO_CORE_BUDGET}; keeping in Tree. Run `skill-sync --core {name}` to override.')
+                    else:
+                        promote_to_core([name])
+                elif name in ce.get_active_core_skills():
+                    demote_to_tree([name])
+        except Exception as e:
+            print(f'  ! Failed to curate {name}: {e}')
+
+
+def list_core():
+    for agent, adir in AGENT_CORE_DIRS.items():
+        if not os.path.isdir(adir):
+            continue
+        items = sorted(
+            e.name for e in os.scandir(adir)
+            if not e.name.startswith('.') and e.name not in {'synced', 'hatch-pet', 'open-vscode'}
+        )
+        print(f'=== {agent.upper()} ({len(items)} Tier 1 Core Skills) ===')
+        print(', '.join(items))
+        print()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='One-command AI-Curated manager for the 3-Tier Skill Framework.'
+    )
+    parser.add_argument(
+        '--install', metavar='GIT_URL',
+        help='Clone a Git repo, absorb all SKILL.md folders, and auto-curate with Gemini RAG'
+    )
+    parser.add_argument(
+        '--curate', nargs='+', metavar='SKILL',
+        help='Run Gemini RAG Curator on existing skill(s) to classify & evaluate Core vs Tree'
+    )
+    parser.add_argument(
+        '--apply', action='store_true',
+        help='With --curate: apply Gemini Core/Tree promotion/demotion decision automatically'
+    )
+    parser.add_argument(
+        '--reindex-rag', action='store_true',
+        help='Build or incrementally update Gemini Embedding 2 vectors for all catalog skills'
+    )
+    parser.add_argument(
+        '--core', nargs='*', metavar='SKILL',
+        help='Promote skill(s) to Tier 1 Core across agy, codex, and claude (or force Core with --install)'
+    )
+    parser.add_argument(
+        '--no-auto-core', action='store_true',
+        help='Keep newly installed skills in Tier 2 Tree even if Gemini recommends Core'
+    )
+    parser.add_argument(
+        '--no-ai', action='store_true',
+        help='Skip Gemini RAG curation (offline/heuristic mode)'
+    )
+    parser.add_argument(
+        '--fast', action='store_true',
+        help='Prefer gemini-3.5-flash-lite first (3,500 RPD across 7 keys) for bulk curation'
+    )
+    parser.add_argument(
+        '--tree', nargs='+', metavar='SKILL',
+        help='Demote skill(s) from Tier 1 Core back to Tier 2 Tree only'
+    )
+    parser.add_argument(
+        '--list-core', action='store_true',
+        help='List active Tier 1 Core skills for all agents'
+    )
+    args = parser.parse_args()
+
+    if args.list_core:
+        list_core()
+        return
+
+    if args.reindex_rag:
+        rebuild_tree(quiet=True)
+        import curator_engine as ce
+        rotator = ce.KeyRotator()
+        store = ce.EmbeddingStore()
+        store.sync_all(rotator, verbose=True)
+        return
+
+    if args.curate:
+        run_ai_curation(
+            args.curate,
+            auto_apply_tier=args.apply,
+            force_all_core=False,
+            fast=args.fast,
+        )
+        rebuild_tree(quiet=True)
+        print('\n[done] AI curation saved and taxonomy tree rebuilt!')
+        return
+
+    if args.install:
+        force_core = args.core is not None
+        installed = install_from_git(args.install)
+        rebuild_tree(quiet=True)
+        if not args.no_ai:
+            run_ai_curation(
+                installed,
+                auto_apply_tier=(not args.no_auto_core),
+                force_all_core=force_core,
+                fast=args.fast,
+            )
+            rebuild_tree(quiet=True)
+        elif force_core:
+            promote_to_core(installed)
+        print('\n[done] Installed, RAG-curated, and synced across catalog + tree!')
+        return
+
+    if args.core:
+        promote_to_core(args.core)
+        return
+
+    if args.tree:
+        demote_to_tree(args.tree)
+        return
+
+    # Default mode: harvest scattered installs -> rebuild -> AI curate new skills -> rebuild
+    newly_added, updated, cleaned = harvest_all()
+    print(f'[sync] Harvest complete: +{len(newly_added)} new, {len(updated)} updated, {cleaned} duplicate/loose entries cleaned.')
+    rebuild_tree(quiet=True)
+
+    if newly_added and not args.no_ai:
+        run_ai_curation(
+            newly_added,
+            auto_apply_tier=(not args.no_auto_core),
+            force_all_core=False,
+            fast=args.fast,
+        )
+        rebuild_tree(quiet=True)
+    elif not args.no_ai:
+        # Incrementally sync any unembedded skills quietly if store already exists
+        try:
+            import curator_engine as ce
+            store = ce.EmbeddingStore()
+            if len(store.names) > 0:
+                rotator = ce.KeyRotator()
+                store.sync_all(rotator, verbose=False)
+        except Exception:
+            pass
+
+    print('[done] Catalog, Tree, RAG Embeddings, and SKILLS_INDEX are fully synced!')
+
+
+if __name__ == '__main__':
+    main()

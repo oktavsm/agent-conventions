@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+*.env
+!*.env.example
+keys.env
+rotator_state.json
+embeddings.npz
+embeddings_meta.json
+ai_classifications.json
